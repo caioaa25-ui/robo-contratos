@@ -12,8 +12,10 @@ Ajuste os caminhos na seção CONFIGURAÇÃO abaixo antes de rodar.
 """
 
 import os
+import re
 import shutil
 import sys
+import unicodedata
 from datetime import datetime
 
 import openpyxl
@@ -28,27 +30,35 @@ NOME_PLANILHA = "Planilha1"
 CAMINHO_TEMPLATE = os.path.join(PASTA_BASE, "template_contrato.docx")
 PASTA_SAIDA = os.path.join(PASTA_BASE, "contratos_gerados")
 
-# Nome da coluna que vira o nome do arquivo gerado
 COLUNA_NOME_ARQUIVO = "Nome"
 
-# Colunas obrigatórias que devem existir na planilha
 COLUNAS_OBRIGATORIAS = ["Nome", "CPF", "Endereco", "Email", "Telefone"]
 
 CAMINHO_LOG = os.path.join(PASTA_BASE, "log_execucao.txt")
+
+ABERTURAS = ["«", "‹", "\u201c", "\""]
+FECHAMENTOS = ["»", "›", "\u201d", "\""]
 # ===============================================================
 
 
 def registrar_log(mensagem: str, arquivo_log: str = CAMINHO_LOG) -> None:
-    """Grava uma linha no arquivo de log, com data/hora, e também imprime na tela."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     linha = f"[{timestamp}] {mensagem}"
     print(linha)
-    with open(arquivo_log, "a", encoding="utf-8") as f:
-        f.write(linha + "\n")
+    try:
+        with open(arquivo_log, "a", encoding="utf-8") as f:
+            f.write(linha + "\n")
+    except Exception:
+        pass
+
+
+def _normalizar(texto: str) -> str:
+    sem_acento = unicodedata.normalize("NFKD", texto)
+    sem_acento = "".join(c for c in sem_acento if not unicodedata.combining(c))
+    return sem_acento.lower().strip()
 
 
 def ler_clientes(caminho_excel: str, nome_planilha: str) -> list[dict]:
-    """Lê a planilha e devolve uma lista de dicionários, um por cliente."""
     if not os.path.isfile(caminho_excel):
         raise FileNotFoundError(f"Planilha não encontrada: {caminho_excel}")
 
@@ -72,7 +82,7 @@ def ler_clientes(caminho_excel: str, nome_planilha: str) -> list[dict]:
     clientes = []
     for i, linha in enumerate(linhas[1:], start=2):
         if all(v is None for v in linha):
-            continue  # pula linhas totalmente vazias
+            continue
         registro = dict(zip(cabecalho, linha))
         registro["_linha_excel"] = i
         clientes.append(registro)
@@ -81,7 +91,6 @@ def ler_clientes(caminho_excel: str, nome_planilha: str) -> list[dict]:
 
 
 def validar_cliente(cliente: dict) -> list[str]:
-    """Devolve a lista de campos obrigatórios que estão vazios para esse cliente."""
     problemas = []
     for campo in COLUNAS_OBRIGATORIAS:
         valor = cliente.get(campo)
@@ -91,51 +100,67 @@ def validar_cliente(cliente: dict) -> list[str]:
 
 
 def nome_arquivo_seguro(texto: str) -> str:
-    """Remove caracteres inválidos para nome de arquivo no Windows/Mac/Linux."""
     invalidos = '<>:"/\\|?*'
     limpo = "".join(c for c in str(texto) if c not in invalidos)
     return limpo.strip()
 
 
-def substituir_em_paragrafo(paragrafo, marcador: str, valor: str) -> bool:
-    """
-    Substitui um marcador («Campo») pelo valor real dentro de um parágrafo,
-    mesmo quando o Word quebra o texto em múltiplos "runs" internos.
-    Devolve True se encontrou e substituiu.
-    """
-    texto_completo = "".join(run.text for run in paragrafo.runs)
-    if marcador not in texto_completo:
+def _construir_regex_marcador(campo: str) -> re.Pattern:
+    aberturas = "".join(re.escape(a) for a in ABERTURAS)
+    fechamentos = "".join(re.escape(f) for f in FECHAMENTOS)
+    campo_escapado = re.escape(campo)
+    padrao = rf"[{aberturas}]\s*{campo_escapado}\s*[{fechamentos}]"
+    return re.compile(padrao, flags=re.IGNORECASE)
+
+
+def substituir_em_paragrafo(paragrafo, campo: str, valor: str) -> bool:
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    nos_texto = paragrafo._p.findall(".//w:t", ns)
+    if not nos_texto:
         return False
 
-    novo_texto = texto_completo.replace(marcador, valor)
+    texto_completo = "".join(no.text or "" for no in nos_texto)
+    regex_marcador = _construir_regex_marcador(campo)
 
-    # Limpa todos os runs existentes e escreve o texto novo no primeiro,
-    # preservando a formatação (fonte, negrito etc.) do primeiro run.
-    for run in paragrafo.runs[1:]:
-        run.text = ""
-    if paragrafo.runs:
-        paragrafo.runs[0].text = novo_texto
+    if not regex_marcador.search(texto_completo):
+        return False
+
+    novo_texto = regex_marcador.sub(valor, texto_completo)
+
+    nos_texto[0].text = novo_texto
+    for no in nos_texto[1:]:
+        no.text = ""
     return True
 
 
-def gerar_contrato(cliente: dict, caminho_saida: str) -> None:
-    """Copia o template e substitui os marcadores pelos dados do cliente."""
-    shutil.copyfile(CAMINHO_TEMPLATE, caminho_saida)
+def gerar_contrato(cliente: dict, caminho_saida: str, caminho_template: str = None) -> dict:
+    template = caminho_template or CAMINHO_TEMPLATE
+    shutil.copyfile(template, caminho_saida)
 
     doc = Document(caminho_saida)
+    resumo = {campo: 0 for campo in COLUNAS_OBRIGATORIAS}
+
+    todos_paragrafos = list(doc.paragraphs)
+    for tabela in doc.tables:
+        for linha in tabela.rows:
+            for celula in linha.cells:
+                todos_paragrafos.extend(celula.paragraphs)
+
     for campo in COLUNAS_OBRIGATORIAS:
-        marcador = f"«{campo}»"
         valor = str(cliente.get(campo, "")).strip()
-        for paragrafo in doc.paragraphs:
-            substituir_em_paragrafo(paragrafo, marcador, valor)
-        # também procura dentro de tabelas, se o template tiver alguma
-        for tabela in doc.tables:
-            for linha in tabela.rows:
-                for celula in linha.cells:
-                    for paragrafo in celula.paragraphs:
-                        substituir_em_paragrafo(paragrafo, marcador, valor)
+        for paragrafo in todos_paragrafos:
+            if substituir_em_paragrafo(paragrafo, campo, valor):
+                resumo[campo] += 1
 
     doc.save(caminho_saida)
+
+    nao_encontrados = [campo for campo, qtd in resumo.items() if qtd == 0]
+    if nao_encontrados:
+        registrar_log(
+            f"AVISO: no template não foi encontrado marcador para: {nao_encontrados}"
+        )
+
+    return resumo
 
 
 def main() -> int:
