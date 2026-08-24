@@ -31,12 +31,17 @@ from flask import Flask, request, send_file, jsonify
 from flask_cors import CORS
 
 # Reaproveita a lógica já validada do robô original
-from gerar_contratos import ler_clientes, validar_cliente, gerar_contrato, nome_arquivo_seguro
+from gerar_contratos import (
+    ler_clientes,
+    validar_cliente,
+    gerar_contrato,
+    nome_arquivo_seguro,
+    COLUNAS_OBRIGATORIAS,
+)
 
 app = Flask(__name__)
 CORS(app)  # permite que um site em outro domínio (ex: Google AI Studio) chame essa API
 
-COLUNAS_OBRIGATORIAS = ["Nome", "CPF", "Endereco", "Email", "Telefone"]
 NOME_PLANILHA_PADRAO = "Planilha1"
 
 
@@ -54,9 +59,6 @@ def gerar_contratos_endpoint():
     arquivo_template = request.files["template"]
     nome_planilha = request.form.get("nome_aba", NOME_PLANILHA_PADRAO)
 
-    # Cria uma pasta temporária isolada para essa requisição específica
-    # (importante: assim vários usuários podem usar a API ao mesmo tempo
-    # sem os arquivos de um se misturarem com os de outro)
     pasta_temp = tempfile.mkdtemp(prefix=f"contratos_{uuid.uuid4().hex}_")
 
     try:
@@ -77,6 +79,8 @@ def gerar_contratos_endpoint():
             return jsonify({"erro": "Nenhum cliente encontrado na planilha."}), 400
 
         resultados = []
+        marcadores_nunca_encontrados = set(COLUNAS_OBRIGATORIAS)
+
         for cliente in clientes:
             nome_cliente = str(cliente.get("Nome", "")).strip()
             problemas = validar_cliente(cliente)
@@ -93,39 +97,34 @@ def gerar_contratos_endpoint():
             caminho_saida = os.path.join(pasta_saida, nome_arquivo)
 
             try:
-                # gerar_contrato usa CAMINHO_TEMPLATE do módulo original;
-                # aqui copiamos manualmente para o template desta requisição
-                shutil.copyfile(caminho_template, caminho_saida)
-                from docx import Document
-                from gerar_contratos import substituir_em_paragrafo
-
-                doc = Document(caminho_saida)
-                for campo in COLUNAS_OBRIGATORIAS:
-                    marcador = f"«{campo}»"
-                    valor = str(cliente.get(campo, "")).strip()
-                    for paragrafo in doc.paragraphs:
-                        substituir_em_paragrafo(paragrafo, marcador, valor)
-                    for tabela in doc.tables:
-                        for linha in tabela.rows:
-                            for celula in linha.cells:
-                                for paragrafo in celula.paragraphs:
-                                    substituir_em_paragrafo(paragrafo, marcador, valor)
-                doc.save(caminho_saida)
+                resumo = gerar_contrato(cliente, caminho_saida, caminho_template)
+                encontrados = [c for c, qtd in resumo.items() if qtd > 0]
+                marcadores_nunca_encontrados -= set(encontrados)
 
                 resultados.append({"cliente": nome_cliente, "status": "gerado", "arquivo": nome_arquivo})
             except Exception as e:
                 resultados.append({"cliente": nome_cliente, "status": "erro", "motivo": str(e)})
 
-        # Compacta tudo num .zip para devolver de uma vez
         buffer_zip = io.BytesIO()
         with zipfile.ZipFile(buffer_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             for nome_arq in os.listdir(pasta_saida):
                 zf.write(os.path.join(pasta_saida, nome_arq), arcname=nome_arq)
-            # inclui um relatório da execução dentro do zip também
-            relatorio = "\n".join(
+
+            linhas_relatorio = [
                 f"{r['cliente']}: {r['status']}" + (f" ({r.get('motivo', '')})" if r.get("motivo") else "")
                 for r in resultados
-            )
+            ]
+            if marcadores_nunca_encontrados:
+                linhas_relatorio.append("")
+                linhas_relatorio.append(
+                    "ATENCAO: os seguintes marcadores nao foram encontrados em NENHUM "
+                    "contrato gerado - confira se o template usa exatamente estes nomes "
+                    "entre aspas angulares, ex: «Nome»:"
+                )
+                for campo in sorted(marcadores_nunca_encontrados):
+                    linhas_relatorio.append(f"  - «{campo}»")
+
+            relatorio = "\n".join(linhas_relatorio)
             zf.writestr("relatorio.txt", relatorio)
         buffer_zip.seek(0)
 
